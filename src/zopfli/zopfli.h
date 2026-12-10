@@ -40,6 +40,25 @@ Defined by this zopfli, whose ZopfliOptions has parallel_for and stop_requested.
 #define ZOPFLI_PARALLEL_FOR 1
 
 /*
+Fills the longest match cache of the master block [instart, inend) of in:
+for every position pos with pos + 258 <= inend, what ZopfliFindLongestMatch
+(limit 258, with sublen) would store there with the hash running from
+max(instart - 32768, 0) up to inend: length[pos - instart],
+dist[pos - instart] and the 16 (length - 3, dist low, dist high) entries at
+sublen[(pos - instart) * 48]. Leaves the other positions alone. Returns 0,
+changing nothing, to leave the block to zopfli's own searches.
+*/
+typedef int (*ZopfliFillCache)(void* ctx, const unsigned char* in,
+                               size_t instart, size_t inend,
+                               unsigned short* length, unsigned short* dist,
+                               unsigned char* sublen);
+
+/*
+Defined by this zopfli, whose ZopfliOptions has fill_cache.
+*/
+#define ZOPFLI_FILL_CACHE 1
+
+/*
 Options used throughout the program.
 */
 typedef struct ZopfliOptions {
@@ -90,6 +109,14 @@ typedef struct ZopfliOptions {
   */
   int (*stop_requested)(void* ctx);
   void* stop_ctx;
+
+  /*
+  If set, each master block's longest match cache is filled through it before
+  the block splitter runs, instead of search by search; the output is the
+  same. Default: NULL.
+  */
+  ZopfliFillCache fill_cache;
+  void* fill_ctx;
 } ZopfliOptions;
 
 /* Initializes options with default values. */

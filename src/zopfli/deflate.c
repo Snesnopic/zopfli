@@ -1060,6 +1060,13 @@ static void ComputePart(const ZopfliOptions* options,
 #ifdef ZOPFLI_LONGEST_MATCH_CACHE
     ZopfliInitCache(inend - instart, &mastercache);
     lmc = &mastercache;
+#if ZOPFLI_CACHE_LENGTH == 16
+    if (options->fill_cache) {
+      options->fill_cache(options->fill_ctx, in, instart, inend,
+                          mastercache.length, mastercache.dist,
+                          mastercache.sublen);
+    }
+#endif
     ZopfliBlockSplitWithCache(options, in, instart, inend,
                               options->blocksplittingmax, &mastercache,
                               &splitpoints_uncompressed, &npoints);

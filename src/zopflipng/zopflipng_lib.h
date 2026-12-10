@@ -144,6 +144,10 @@ struct ZopfliPNGOptions {
   // nonzero, the result is incomplete and must be discarded. Default: NULL.
   int (*stop_requested)(void* ctx);
   void* stop_ctx;
+
+  // ZopfliOptions::fill_cache, passed on to every zopfli run
+  ZopfliFillCache fill_cache;
+  void* fill_ctx;
 };
 
 // Returns 0 on success, error code otherwise.

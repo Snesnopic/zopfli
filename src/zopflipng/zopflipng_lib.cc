@@ -44,7 +44,9 @@ ZopfliPNGOptions::ZopfliPNGOptions()
   , parallel_ctx(0)
   , parallel_width(0)
   , stop_requested(0)
-  , stop_ctx(0) {
+  , stop_ctx(0)
+  , fill_cache(0)
+  , fill_ctx(0) {
 }
 
 // Deflate compressor passed as fuction pointer to LodePNG to have it use Zopfli
@@ -66,6 +68,8 @@ unsigned CustomPNGDeflate(unsigned char** out, size_t* outsize,
   options.parallel_width = png_options->parallel_width;
   options.stop_requested = png_options->stop_requested;
   options.stop_ctx = png_options->stop_ctx;
+  options.fill_cache = png_options->fill_cache;
+  options.fill_ctx = png_options->fill_ctx;
 
   ZopfliDeflate(&options, 2 /* Dynamic */, 1, in, insize, &bp, out, outsize);
 
