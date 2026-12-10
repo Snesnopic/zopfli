@@ -37,4 +37,6 @@ void ZopfliInitOptions(ZopfliOptions* options) {
   options->parallel_width = 0;
   options->stop_requested = 0;
   options->stop_ctx = 0;
+  options->fill_cache = 0;
+  options->fill_ctx = 0;
 }
