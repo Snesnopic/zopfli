@@ -157,6 +157,10 @@ struct ZopfliPNGOptions {
                         size_t linebytes, unsigned bytewidth,
                         unsigned char* filters);
   void* choose_filters_ctx;
+
+  // ZopfliOptions::fill_cache, passed on to every zopfli run
+  ZopfliFillCache fill_cache;
+  void* fill_ctx;
 };
 
 // Returns 0 on success, error code otherwise.
