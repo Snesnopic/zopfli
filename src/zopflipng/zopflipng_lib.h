@@ -43,6 +43,8 @@ enum ZopfliPNGFilterStrategy {
   kStrategyEntropy,
   kStrategyPredefined,
   kStrategyBruteForce,
+  /* One filter per row, chosen by ZopfliPNGOptions::choose_filters; C++ only */
+  kStrategyIncremental,
   kNumFilterStrategies /* Not a strategy but used for the size of this enum */
 };
 
@@ -144,6 +146,17 @@ struct ZopfliPNGOptions {
   // nonzero, the result is incomplete and must be discarded. Default: NULL.
   int (*stop_requested)(void* ctx);
   void* stop_ctx;
+
+  // If set, kStrategyIncremental gets one filter type per row from it, and the
+  // automatic filter strategy tries that strategy too. rows holds the h
+  // unfiltered scanlines the encoder would write, each a 0 filter byte and
+  // linebytes bytes; bytewidth is the bytes per pixel, at least 1. It writes h
+  // filter types (0 to 4) and returns nonzero, or returns 0 to choose none.
+  // Default: NULL.
+  int (*choose_filters)(void* ctx, const unsigned char* rows, size_t h,
+                        size_t linebytes, unsigned bytewidth,
+                        unsigned char* filters);
+  void* choose_filters_ctx;
 };
 
 // Returns 0 on success, error code otherwise.

@@ -44,7 +44,9 @@ ZopfliPNGOptions::ZopfliPNGOptions()
   , parallel_ctx(0)
   , parallel_width(0)
   , stop_requested(0)
-  , stop_ctx(0) {
+  , stop_ctx(0)
+  , choose_filters(0)
+  , choose_filters_ctx(0) {
 }
 
 // Deflate compressor passed as fuction pointer to LodePNG to have it use Zopfli
@@ -167,6 +169,59 @@ void LossyOptimizeTransparent(lodepng::State* inputstate, unsigned char* image,
 
 // Tries to optimize given a single PNG filter strategy.
 // Returns 0 if ok, other value for error
+// TryOptimize's error when kStrategyIncremental has no filters to use; not a
+// LodePNG error code.
+static const unsigned kNoIncrementalFilters = 10000;
+
+// Keeps the data LodePNG would compress instead of compressing it.
+static unsigned CaptureDeflate(unsigned char** out, size_t* outsize,
+                               const unsigned char* in, size_t insize,
+                               const LodePNGCompressSettings* settings) {
+  std::vector<unsigned char>* rows =
+      static_cast<std::vector<unsigned char>*>(
+          const_cast<void*>(settings->custom_context));
+  rows->assign(in, in + insize);
+  *out = static_cast<unsigned char*>(malloc(1));
+  if (!*out) return 83;
+  (*out)[0] = 3;  // an empty final fixed block
+  *outsize = 1;
+  return 0;
+}
+
+// Asks png_options->choose_filters for the filters of the scanlines that
+// encoding image with state writes.
+static bool IncrementalFilters(const std::vector<unsigned char>& image,
+                               unsigned w, unsigned h,
+                               const lodepng::State& state,
+                               const ZopfliPNGOptions* png_options,
+                               std::vector<unsigned char>* filters) {
+  if (!png_options || !png_options->choose_filters || h == 0) return false;
+  lodepng::State capture(state);
+  std::vector<unsigned char> rows;
+  capture.encoder.zlibsettings.custom_zlib = 0;
+  capture.encoder.zlibsettings.custom_deflate = CaptureDeflate;
+  capture.encoder.zlibsettings.custom_context = &rows;
+  capture.encoder.filter_strategy = LFS_ZERO;
+  capture.encoder.predefined_filters = 0;
+  std::vector<unsigned char> png;
+  if (lodepng::encode(png, image, w, h, capture)) return false;
+  LodePNGInfo info = lodepng::getPNGHeaderInfo(png);
+  if (info.interlace_method != 0) return false;
+  const unsigned bpp = lodepng_get_bpp(&info.color);
+  const size_t linebytes = (static_cast<size_t>(w) * bpp + 7) / 8;
+  if (rows.size() != static_cast<size_t>(h) * (linebytes + 1)) return false;
+  filters->assign(h, 0);
+  if (!png_options->choose_filters(png_options->choose_filters_ctx, &rows[0],
+                                   h, linebytes, (bpp + 7) / 8,
+                                   &(*filters)[0])) {
+    return false;
+  }
+  for (size_t i = 0; i < filters->size(); i++) {
+    if ((*filters)[i] > 4) return false;
+  }
+  return true;
+}
+
 unsigned TryOptimize(
     const std::vector<unsigned char>& image, unsigned w, unsigned h,
     const lodepng::State& inputstate, bool bit16, bool keep_colortype,
@@ -231,6 +286,13 @@ unsigned TryOptimize(
       state.encoder.filter_strategy = LFS_PREDEFINED;
       state.encoder.predefined_filters = &filters[0];
       break;
+    case kStrategyIncremental:
+      if (!IncrementalFilters(image, w, h, state, png_options, &filters)) {
+        return kNoIncrementalFilters;
+      }
+      state.encoder.filter_strategy = LFS_PREDEFINED;
+      state.encoder.predefined_filters = &filters[0];
+      break;
     default:
       break;
   }
@@ -260,6 +322,14 @@ unsigned TryOptimize(
         state.info_png.color.key_b = (stats.key_b & 255u);
       }
 
+      // the other color type has other scanlines, so other filters
+      std::vector<unsigned char> filters2;
+      if (filterstrategy == kStrategyIncremental) {
+        if (!IncrementalFilters(image, w, h, state, png_options, &filters2)) {
+          return 0;
+        }
+        state.encoder.predefined_filters = &filters2[0];
+      }
       std::vector<unsigned char> out2;
       error = lodepng::encode(out2, image, w, h, state);
       if (out2.size() < out->size()) out->swap(out2);
@@ -329,23 +399,43 @@ unsigned AutoChooseFilterStrategy(const std::vector<unsigned char>& image,
   // better.
   int windowsize = 8192;
 
-  std::vector<StrategyTrial> trials(numstrategies);
+  // brute force is never tried here, kStrategyIncremental only with a chooser
+  std::vector<StrategyTrial> trials;
+  std::vector<int> trial_strategy;
   for (int i = 0; i < numstrategies; i++) {
-    trials[i] = StrategyTrial{&image, w, h, &inputstate, bit16, keep_colortype,
-                              &origfile, strategies[i], false, windowsize, 0};
+    if (strategies[i] == kStrategyBruteForce) continue;
+    if (strategies[i] == kStrategyIncremental && !png_options.choose_filters) {
+      continue;
+    }
+    trials.push_back(StrategyTrial{&image, w, h, &inputstate, bit16,
+                                   keep_colortype, &origfile, strategies[i],
+                                   false, windowsize, &png_options});
+    trial_strategy.push_back(i);
   }
   RunTrials(&trials, png_options);
 
-  for (int i = 0; i < numstrategies; i++) {
-    if (trials[i].error) return trials[i].error;
-    if (bestsize == 0 || trials[i].out.size() < bestsize) {
-      bestsize = trials[i].out.size();
-      bestfilter = i;
+  // the estimate can favor kStrategyIncremental where the full compression
+  // doesn't, so the best other strategy then runs as well
+  size_t beststandardsize = 0;
+  int beststandard = -1;
+  for (size_t t = 0; t < trials.size(); t++) {
+    if (trials[t].error == kNoIncrementalFilters) continue;
+    if (trials[t].error) return trials[t].error;
+    if (bestsize == 0 || trials[t].out.size() < bestsize) {
+      bestsize = trials[t].out.size();
+      bestfilter = trial_strategy[t];
+    }
+    if (strategies[trial_strategy[t]] != kStrategyIncremental &&
+        (beststandardsize == 0 || trials[t].out.size() < beststandardsize)) {
+      beststandardsize = trials[t].out.size();
+      beststandard = trial_strategy[t];
     }
   }
 
   for (int i = 0; i < numstrategies; i++) {
-    enable[i] = (i == bestfilter);
+    enable[i] = (i == bestfilter) ||
+                (strategies[bestfilter] == kStrategyIncremental &&
+                 i == beststandard);
   }
 
   return 0;  /* OK */
@@ -408,14 +498,15 @@ int ZopfliPNGOptimize(const std::vector<unsigned char>& origpng,
 
   ZopfliPNGFilterStrategy filterstrategies[kNumFilterStrategies] = {
     kStrategyZero, kStrategyOne, kStrategyTwo, kStrategyThree, kStrategyFour,
-    kStrategyMinSum, kStrategyEntropy, kStrategyPredefined, kStrategyBruteForce
+    kStrategyMinSum, kStrategyEntropy, kStrategyPredefined, kStrategyBruteForce,
+    kStrategyIncremental
   };
   bool strategy_enable[kNumFilterStrategies] = {
-    false, false, false, false, false, false, false, false, false
+    false, false, false, false, false, false, false, false, false, false
   };
   std::string strategy_name[kNumFilterStrategies] = {
     "zero", "one", "two", "three", "four",
-    "minimum sum", "entropy", "predefined", "brute force"
+    "minimum sum", "entropy", "predefined", "brute force", "incremental"
   };
   for (size_t i = 0; i < png_options.filter_strategies.size(); i++) {
     strategy_enable[png_options.filter_strategies[i]] = true;
@@ -477,8 +568,7 @@ int ZopfliPNGOptimize(const std::vector<unsigned char>& origpng,
     if (png_options.auto_filter_strategy) {
       error = AutoChooseFilterStrategy(image, w, h, inputstate, bit16,
                                        keep_colortype, origpng,
-                                       /* Don't try brute force */
-                                       kNumFilterStrategies - 1,
+                                       kNumFilterStrategies,
                                        filterstrategies, strategy_enable,
                                        png_options);
     }
@@ -502,6 +592,10 @@ int ZopfliPNGOptimize(const std::vector<unsigned char>& origpng,
     // In the order of the strategies, as when they're tried one at a time.
     for (size_t t = 0; t < trials.size(); t++) {
       error = trials[t].error;
+      if (error == kNoIncrementalFilters) {
+        error = bestsize == 0 && t + 1 == trials.size() ? 1 : 0;
+        continue;
+      }
       if (!error) {
         if (verbose) {
           printf("Filter strategy %s: %d bytes\n",
