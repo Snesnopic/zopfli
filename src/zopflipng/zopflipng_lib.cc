@@ -361,6 +361,11 @@ struct StrategyTrial {
 
 static void RunTrial(void* arg, size_t i) {
   StrategyTrial& t = (*static_cast<std::vector<StrategyTrial>*>(arg))[i];
+  // the caller discards the result of a run it stops
+  const ZopfliPNGOptions& options = *t.png_options;
+  if (options.stop_requested && options.stop_requested(options.stop_ctx)) {
+    return;
+  }
   t.error = TryOptimize(*t.image, t.w, t.h, *t.inputstate, t.bit16,
                         t.keep_colortype, *t.origfile, t.strategy,
                         t.use_zopfli, t.windowsize, t.png_options, &t.out);
