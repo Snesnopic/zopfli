@@ -233,6 +233,8 @@ unsigned TryOptimize(
 
   lodepng::State state;
   state.encoder.zlibsettings.windowsize = windowsize;
+  state.encoder.zlibsettings.stop_requested = png_options->stop_requested;
+  state.encoder.zlibsettings.stop_ctx = png_options->stop_ctx;
   if (use_zopfli && png_options->use_zopfli) {
     state.encoder.zlibsettings.custom_deflate = CustomPNGDeflate;
     state.encoder.zlibsettings.custom_context = png_options;
@@ -337,7 +339,10 @@ unsigned TryOptimize(
   }
 
   if (error) {
-    printf("Encoding error %u: %s\n", error, lodepng_error_text(error));
+    // 1000: stopped, not a failure to report
+    if (error != 1000) {
+      printf("Encoding error %u: %s\n", error, lodepng_error_text(error));
+    }
     return error;
   }
 

@@ -2102,7 +2102,8 @@ static unsigned lodepng_deflatev(ucvector* out, const unsigned char* in, size_t 
       size_t end = start + blocksize;
       if(end > insize) end = insize;
 
-      if(settings->btype == 1) error = deflateFixed(&writer, &hash, in, start, end, settings, final);
+      if(settings->stop_requested && settings->stop_requested(settings->stop_ctx)) error = 1000;
+      else if(settings->btype == 1) error = deflateFixed(&writer, &hash, in, start, end, settings, final);
       else if(settings->btype == 2) error = deflateDynamic(&writer, &hash, in, start, end, settings, final);
     }
   }
@@ -2342,9 +2343,11 @@ void lodepng_compress_settings_init(LodePNGCompressSettings* settings) {
   settings->custom_zlib = 0;
   settings->custom_deflate = 0;
   settings->custom_context = 0;
+  settings->stop_requested = 0;
+  settings->stop_ctx = 0;
 }
 
-const LodePNGCompressSettings lodepng_default_compress_settings = {2, 1, DEFAULT_WINDOWSIZE, 3, 128, 1, 0, 0, 0};
+const LodePNGCompressSettings lodepng_default_compress_settings = {2, 1, DEFAULT_WINDOWSIZE, 3, 128, 1, 0, 0, 0, 0, 0};
 
 
 #endif /*LODEPNG_COMPILE_ENCODER*/
@@ -6258,6 +6261,7 @@ const char* lodepng_error_text(unsigned code) {
     /*max ICC size limit can be configured in LodePNGDecoderSettings. This error prevents
     unreasonable memory consumption when decoding due to impossibly large ICC profile*/
     case 113: return "ICC profile unreasonably large";
+    case 1000: return "stopped by the caller";
   }
   return "unknown error code";
 }

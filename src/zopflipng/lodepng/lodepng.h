@@ -323,6 +323,10 @@ struct LodePNGCompressSettings /*deflate = compress*/ {
                              const LodePNGCompressSettings*);
 
   const void* custom_context; /*optional custom settings for custom functions*/
+
+  /*if set, the built in deflate asks it before each block whether to stop, and then fails with error 1000 (default: null)*/
+  int (*stop_requested)(void*);
+  void* stop_ctx;
 };
 
 extern const LodePNGCompressSettings lodepng_default_compress_settings;
