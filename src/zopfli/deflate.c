@@ -249,6 +249,141 @@ static size_t EncodeTree(const unsigned* ll_lengths,
   return result_size;
 }
 
+/* Longest list of code lengths a tree holds. */
+#define ZOPFLI_TREE_MAX (ZOPFLI_NUM_LL + ZOPFLI_NUM_D)
+
+/* A tree's code lengths as code length symbols with their extra bits. */
+typedef struct TreeRle {
+  unsigned char symbols[ZOPFLI_TREE_MAX];
+  unsigned char extra[ZOPFLI_TREE_MAX];
+  size_t size;
+} TreeRle;
+
+/* Size in bits of the tree written as rle, and its code length code. */
+static size_t TreeRleSize(const TreeRle* rle, unsigned* clcl, unsigned* hclen) {
+  static const unsigned order[19] = {
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
+  };
+  size_t clcounts[19] = {0};
+  size_t i, size;
+  for (i = 0; i < rle->size; i++) clcounts[rle->symbols[i]]++;
+  ZopfliCalculateBitLengths(clcounts, 19, 7, clcl);
+  *hclen = 15;
+  while (*hclen > 0 && clcounts[order[*hclen + 4 - 1]] == 0) (*hclen)--;
+  size = 14 + (*hclen + 4) * 3;
+  for (i = 0; i < 19; i++) size += clcl[i] * clcounts[i];
+  return size + clcounts[16] * 2 + clcounts[17] * 3 + clcounts[18] * 7;
+}
+
+/* The cheapest way to write the lengths when each symbol costs cost bits. */
+static void CheapestTreeRle(const unsigned char* lengths, size_t n,
+                            const unsigned* cost, TreeRle* rle) {
+  unsigned best[ZOPFLI_TREE_MAX + 1];
+  unsigned char symbol[ZOPFLI_TREE_MAX + 1];
+  unsigned char step[ZOPFLI_TREE_MAX + 1];
+  size_t run = 0, i, k;
+  best[n] = 0;
+  for (i = n; i-- > 0;) {
+    run = i + 1 < n && lengths[i + 1] == lengths[i] ? run + 1 : 1;
+    best[i] = cost[lengths[i]] + best[i + 1];
+    symbol[i] = lengths[i];
+    step[i] = 1;
+    if (lengths[i] == 0) {
+      for (k = 3; k <= run && k <= 138; k++) {
+        unsigned c = best[i + k] + (k < 11 ? cost[17] + 3 : cost[18] + 7);
+        if (c < best[i]) {
+          best[i] = c;
+          symbol[i] = k < 11 ? 17 : 18;
+          step[i] = (unsigned char)k;
+        }
+      }
+    }
+    if (i > 0 && lengths[i - 1] == lengths[i]) {
+      for (k = 3; k <= run && k <= 6; k++) {
+        unsigned c = best[i + k] + cost[16] + 2;
+        if (c < best[i]) {
+          best[i] = c;
+          symbol[i] = 16;
+          step[i] = (unsigned char)k;
+        }
+      }
+    }
+  }
+  rle->size = 0;
+  for (i = 0; i < n; i += step[i]) {
+    rle->symbols[rle->size] = symbol[i];
+    rle->extra[rle->size++] = symbol[i] < 16 ? 0 :
+        (unsigned char)(step[i] - (symbol[i] == 18 ? 11 : 3));
+  }
+}
+
+/*
+Alternates between the cheapest way to write the lengths under a code length
+code and the best code for it, from a few starting codes. Returns the size.
+*/
+static size_t SmallestTreeRle(const unsigned* ll_lengths,
+                              const unsigned* d_lengths,
+                              unsigned* hlit, unsigned* hdist, TreeRle* best) {
+  /* Costs of 16, 17 and 18 to start from; the other symbols cost 4. */
+  static const unsigned char starts[5][3] = {
+    {4, 4, 4}, {3, 4, 4}, {5, 5, 3}, {2, 3, 5}, {9, 9, 9}
+  };
+  unsigned char lengths[ZOPFLI_TREE_MAX];
+  size_t n, i, s, bestsize = 0;
+  *hlit = 29;
+  *hdist = 29;
+  while (*hlit > 0 && ll_lengths[257 + *hlit - 1] == 0) (*hlit)--;
+  while (*hdist > 0 && d_lengths[1 + *hdist - 1] == 0) (*hdist)--;
+  n = *hlit + 257;
+  for (i = 0; i < n; i++) lengths[i] = (unsigned char)ll_lengths[i];
+  for (i = 0; i < *hdist + 1; i++) lengths[n + i] = (unsigned char)d_lengths[i];
+  n += *hdist + 1;
+
+  for (s = 0; s < 5; s++) {
+    unsigned cost[19], clcl[19], hclen;
+    size_t last = 0;
+    for (i = 0; i < 16; i++) cost[i] = 4;
+    for (i = 16; i < 19; i++) cost[i] = starts[s][i - 16];
+    for (;;) {
+      TreeRle rle;
+      size_t size;
+      CheapestTreeRle(lengths, n, cost, &rle);
+      size = TreeRleSize(&rle, clcl, &hclen);
+      if (last != 0 && size >= last) break;
+      last = size;
+      if (bestsize == 0 || size < bestsize) {
+        bestsize = size;
+        *best = rle;
+      }
+      for (i = 0; i < 19; i++) cost[i] = clcl[i] ? clcl[i] : 7;
+    }
+  }
+  return bestsize;
+}
+
+static void WriteTreeRle(unsigned hlit, unsigned hdist, const TreeRle* rle,
+                         unsigned char* bp,
+                         unsigned char** out, size_t* outsize) {
+  static const unsigned order[19] = {
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
+  };
+  unsigned clcl[19], clsymbols[19], hclen;
+  size_t i;
+  TreeRleSize(rle, clcl, &hclen);
+  ZopfliLengthsToSymbols(clcl, 19, 7, clsymbols);
+  AddBits(hlit, 5, bp, out, outsize);
+  AddBits(hdist, 5, bp, out, outsize);
+  AddBits(hclen, 4, bp, out, outsize);
+  for (i = 0; i < hclen + 4; i++) AddBits(clcl[order[i]], 3, bp, out, outsize);
+  for (i = 0; i < rle->size; i++) {
+    unsigned symbol = rle->symbols[i];
+    AddHuffmanBits(clsymbols[symbol], clcl[symbol], bp, out, outsize);
+    if (symbol == 16) AddBits(rle->extra[i], 2, bp, out, outsize);
+    else if (symbol == 17) AddBits(rle->extra[i], 3, bp, out, outsize);
+    else if (symbol == 18) AddBits(rle->extra[i], 7, bp, out, outsize);
+  }
+}
+
 static void AddDynamicTree(const unsigned* ll_lengths,
                            const unsigned* d_lengths,
                            unsigned char* bp,
@@ -256,6 +391,8 @@ static void AddDynamicTree(const unsigned* ll_lengths,
   int i;
   int best = 0;
   size_t bestsize = 0;
+  unsigned hlit, hdist;
+  TreeRle rle;
 
   for(i = 0; i < 8; i++) {
     size_t size = EncodeTree(ll_lengths, d_lengths,
@@ -265,6 +402,11 @@ static void AddDynamicTree(const unsigned* ll_lengths,
       bestsize = size;
       best = i;
     }
+  }
+
+  if (SmallestTreeRle(ll_lengths, d_lengths, &hlit, &hdist, &rle) < bestsize) {
+    WriteTreeRle(hlit, hdist, &rle, bp, out, outsize);
+    return;
   }
 
   EncodeTree(ll_lengths, d_lengths,
