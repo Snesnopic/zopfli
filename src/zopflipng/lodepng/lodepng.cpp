@@ -30,6 +30,8 @@ Rename this file to lodepng.cpp to use it for C++, or to lodepng.c to use it for
 
 #include "lodepng.h"
 
+#include <string.h> /* memcpy */
+
 #ifdef LODEPNG_COMPILE_DISK
 #include <limits.h> /* LONG_MAX */
 #include <stdio.h> /* file handling */
@@ -1570,6 +1572,23 @@ static unsigned countZeros(const unsigned char* data, size_t size, size_t pos) {
   return (unsigned)(data - start);
 }
 
+/*how many bytes from a and b on are the same, up to end; b is before a*/
+static const unsigned char* skipEqual(const unsigned char* a, const unsigned char* b, const unsigned char* end) {
+  while(end - a >= 8) {
+    unsigned long long x, y;
+    memcpy(&x, a, 8);
+    memcpy(&y, b, 8);
+    if(x != y) break;
+    a += 8;
+    b += 8;
+  }
+  while(a != end && *a == *b) {
+    ++a;
+    ++b;
+  }
+  return a;
+}
+
 /*wpos = pos & (windowsize - 1)*/
 static void updateHashChain(Hash* hash, size_t wpos, unsigned hashval, unsigned short numzeros) {
   hash->val[wpos] = (int)hashval;
@@ -1611,6 +1630,7 @@ static unsigned encodeLZ77(uivector* out, Hash* hash,
   unsigned prev_offset;
   const unsigned char *lastptr, *foreptr, *backptr;
   unsigned hashpos;
+  unsigned follow; /*whether hashpos is on the chain of bytes ahead of pos instead of its own*/
 
   if(windowsize == 0 || windowsize > 32768) return 60; /*error: windowsize smaller/larger than allowed*/
   if((windowsize & (windowsize - 1)) != 0) return 90; /*error: must be power of two*/
@@ -1642,29 +1662,29 @@ static unsigned encodeLZ77(uivector* out, Hash* hash,
 
     /*search for the longest string*/
     prev_offset = 0;
+    follow = 0;
     for(;;) {
       if(chainlength++ >= maxchainlength) break;
-      current_offset = (unsigned)(hashpos <= wpos ? wpos - hashpos : wpos - hashpos + windowsize);
+      /*following the bytes at some distance ahead, the offset is already known*/
+      if(!follow) current_offset = (unsigned)(hashpos <= wpos ? wpos - hashpos : wpos - hashpos + windowsize);
 
       if(current_offset < prev_offset) break; /*stop when went completely around the circular buffer*/
       prev_offset = current_offset;
-      if(current_offset > 0) {
+      /*only a longer match counts, and that one has the byte after the best length in common too*/
+      if(current_offset > 0 && &in[pos + length] < lastptr && in[pos + length] == in[pos + length - current_offset]) {
         /*test the next characters*/
         foreptr = &in[pos];
         backptr = &in[pos - current_offset];
 
         /*common case in PNGs is lots of zeros. Quickly skip over them as a speedup*/
-        if(numzeros >= 3) {
+        if(numzeros >= 3 && !follow) {
           unsigned skip = hash->zeros[hashpos];
           if(skip > numzeros) skip = numzeros;
           backptr += skip;
           foreptr += skip;
         }
 
-        while(foreptr != lastptr && *backptr == *foreptr) /*maximum supported length by deflate is max length*/ {
-          ++backptr;
-          ++foreptr;
-        }
+        foreptr = skipEqual(foreptr, backptr, lastptr); /*maximum supported length by deflate is max length*/
         current_length = (unsigned)(foreptr - &in[pos]);
 
         if(current_length > length) {
@@ -1673,7 +1693,50 @@ static unsigned encodeLZ77(uivector* out, Hash* hash,
           /*jump out once a length of max length is found (speed gain). This also jumps
           out if length is MAX_SUPPORTED_DEFLATE_LENGTH*/
           if(current_length >= nicematch) break;
+
+          /*a longer match shares every 3 bytes of this one, so go on along the chain that jumps back the furthest.
+          Not near the start of a block, whose previous 2 positions are hashed differently, nor inside zeros, which
+          are hashed by their count, nor where the chain length can run out.*/
+          if(length >= 3 && pos - inpos >= windowsize && maxchainlength >= windowsize && (numzeros < 3 || length > numzeros)) {
+            unsigned ahead = length - 3, best = 0, slot = (unsigned)((wpos - current_offset) & (windowsize - 1));
+            if(ahead > current_offset) ahead = current_offset; /*what comes after pos isn't in the chains yet*/
+            for(i = 0; i <= ahead; ++i) {
+              unsigned at = (slot + i) & (windowsize - 1);
+              unsigned jump = (at - hash->chain[at]) & (windowsize - 1);
+              if(jump == 0) jump = windowsize; /*no earlier position*/
+              if(jump > best) {
+                best = jump;
+                hashpos = at;
+              }
+            }
+            if(current_offset + best >= windowsize) break;
+            follow = 1;
+          }
         }
+      }
+
+      if(follow) {
+        /*on to the next position whose last 4 bytes up to the one after the best length are the same*/
+        const unsigned short* chain = hash->chain;
+        const int* val = hash->val;
+        const int key = val[hashpos];
+        const unsigned char* last = &in[pos + length - 3];
+        unsigned want, have;
+        if(last + 3 >= lastptr) break; /*as long as it gets*/
+        memcpy(&want, last, 4);
+        do {
+          unsigned next = chain[hashpos];
+          unsigned jump = (hashpos - next) & (windowsize - 1);
+          current_offset += jump;
+          if(jump == 0 || current_offset >= windowsize || val[next] != key) {
+            follow = 2;
+            break;
+          }
+          hashpos = next;
+          memcpy(&have, last - current_offset, 4);
+        } while(have != want);
+        if(follow == 2) break;
+        continue;
       }
 
       if(hashpos == hash->chain[hashpos]) break;
