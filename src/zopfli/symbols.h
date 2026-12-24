@@ -34,11 +34,25 @@ Utilities for using the lz77 symbols of the deflate spec.
 # define ZOPFLI_HAS_BUILTIN_CLZ
 #endif
 
+#if defined(_MSC_VER) && !defined(ZOPFLI_HAS_BUILTIN_CLZ)
+# include <intrin.h>
+# define ZOPFLI_HAS_LOG2
+/* floor(log2(x)) of x > 0 */
+static __forceinline int ZopfliLog2(int x) {
+  unsigned long l;
+  _BitScanReverse(&l, (unsigned long)x);
+  return (int)l;
+}
+#elif defined(ZOPFLI_HAS_BUILTIN_CLZ)
+# define ZOPFLI_HAS_LOG2
+# define ZopfliLog2(x) (31 ^ __builtin_clz(x))
+#endif
+
 /* Gets the amount of extra bits for the given dist, cfr. the DEFLATE spec. */
 static int ZopfliGetDistExtraBits(int dist) {
-#ifdef ZOPFLI_HAS_BUILTIN_CLZ
+#ifdef ZOPFLI_HAS_LOG2
   if (dist < 5) return 0;
-  return (31 ^ __builtin_clz(dist - 1)) - 1; /* log2(dist - 1) - 1 */
+  return ZopfliLog2(dist - 1) - 1;
 #else
   if (dist < 5) return 0;
   else if (dist < 9) return 1;
@@ -59,11 +73,11 @@ static int ZopfliGetDistExtraBits(int dist) {
 
 /* Gets value of the extra bits for the given dist, cfr. the DEFLATE spec. */
 static int ZopfliGetDistExtraBitsValue(int dist) {
-#ifdef ZOPFLI_HAS_BUILTIN_CLZ
+#ifdef ZOPFLI_HAS_LOG2
   if (dist < 5) {
     return 0;
   } else {
-    int l = 31 ^ __builtin_clz(dist - 1); /* log2(dist - 1) */
+    int l = ZopfliLog2(dist - 1);
     return (dist - (1 + (1 << l))) & ((1 << (l - 1)) - 1);
   }
 #else
@@ -86,11 +100,11 @@ static int ZopfliGetDistExtraBitsValue(int dist) {
 
 /* Gets the symbol for the given dist, cfr. the DEFLATE spec. */
 static int ZopfliGetDistSymbol(int dist) {
-#ifdef ZOPFLI_HAS_BUILTIN_CLZ
+#ifdef ZOPFLI_HAS_LOG2
   if (dist < 5) {
     return dist - 1;
   } else {
-    int l = (31 ^ __builtin_clz(dist - 1)); /* log2(dist - 1) */
+    int l = ZopfliLog2(dist - 1);
     int r = ((dist - 1) >> (l - 1)) & 1;
     return l * 2 + r;
   }
