@@ -23,6 +23,9 @@ Author: jyrki.alakuijala@gmail.com (Jyrki Alakuijala)
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 
 #include "blocksplitter.h"
 #include "squeeze.h"
@@ -993,12 +996,17 @@ static void AddLZ77Block(const ZopfliOptions* options, int btype, int final,
   }
 }
 
-static void AddLZ77BlockAutoType(const ZopfliOptions* options, int final,
-                                 const ZopfliLZ77Store* lz77,
-                                 size_t lstart, size_t lend,
-                                 size_t expected_data_size,
-                                 unsigned char* bp,
-                                 unsigned char** out, size_t* outsize) {
+/*
+Adds the block in the type that takes the fewest bits. If stored isn't null, a
+block that is best left uncompressed isn't added: its byte range goes there and
+the return value is 1, since its padding depends on where the block begins.
+*/
+static int AddLZ77BlockAutoType(const ZopfliOptions* options, int final,
+                                const ZopfliLZ77Store* lz77,
+                                size_t lstart, size_t lend,
+                                size_t expected_data_size, size_t* stored,
+                                unsigned char* bp,
+                                unsigned char** out, size_t* outsize) {
   double uncompressedcost = ZopfliCalculateBlockSize(lz77, lstart, lend, 0);
   double fixedcost = ZopfliCalculateBlockSize(lz77, lstart, lend, 1);
   double dyncost = ZopfliCalculateBlockSize(lz77, lstart, lend, 2);
@@ -1007,6 +1015,7 @@ static void AddLZ77BlockAutoType(const ZopfliOptions* options, int final,
   with fixed huffman tree to check if smaller. Only do this for small blocks or
   blocks which already are pretty good with fixed huffman tree. */
   int expensivefixed = (lz77->size < 1000) || fixedcost <= dyncost * 1.1;
+  int left = 0;
 
   ZopfliLZ77Store fixedstore;
   if (lstart == lend) {
@@ -1014,7 +1023,7 @@ static void AddLZ77BlockAutoType(const ZopfliOptions* options, int final,
     AddBits(final, 1, bp, out, outsize);
     AddBits(1, 2, bp, out, outsize);  /* btype 01 */
     AddBits(0, 7, bp, out, outsize);  /* end symbol has code 0000000 */
-    return;
+    return 0;
   }
   ZopfliInitLZ77Store(lz77->data, &fixedstore);
   if (expensivefixed) {
@@ -1030,8 +1039,14 @@ static void AddLZ77BlockAutoType(const ZopfliOptions* options, int final,
   }
 
   if (uncompressedcost < fixedcost && uncompressedcost < dyncost) {
-    AddLZ77Block(options, 0, final, lz77, lstart, lend,
-                 expected_data_size, bp, out, outsize);
+    if (stored) {
+      stored[0] = lz77->pos[lstart];
+      stored[1] = stored[0] + ZopfliLZ77GetByteRange(lz77, lstart, lend);
+      left = 1;
+    } else {
+      AddLZ77Block(options, 0, final, lz77, lstart, lend,
+                   expected_data_size, bp, out, outsize);
+    }
   } else if (fixedcost < dyncost) {
     if (expensivefixed) {
       AddLZ77Block(options, 1, final, &fixedstore, 0, fixedstore.size,
@@ -1046,6 +1061,7 @@ static void AddLZ77BlockAutoType(const ZopfliOptions* options, int final,
   }
 
   ZopfliCleanLZ77Store(&fixedstore);
+  return left;
 }
 
 /*
@@ -1308,7 +1324,7 @@ static void EmitPart(const ZopfliOptions* options, int final, ZopfliPart* part,
     size_t start = i == 0 ? 0 : part->splitpoints[i - 1];
     size_t end = i == part->npoints ? part->lz77.size : part->splitpoints[i];
     AddLZ77BlockAutoType(options, i == part->npoints && final,
-                         &part->lz77, start, end, 0,
+                         &part->lz77, start, end, 0, 0,
                          bp, out, outsize);
   }
 
@@ -1352,62 +1368,147 @@ void ZopfliDeflatePart(const ZopfliOptions* options, int btype, int final,
 }
 
 #if ZOPFLI_MASTER_BLOCK_SIZE != 0
+/* A block left uncompressed, and the bit of its part's output it goes at. */
+typedef struct StoredBlock {
+  size_t at;
+  size_t range[2];
+  int final;
+} StoredBlock;
+
+/* The output of a master block, from bit 0 on and without its stored blocks. */
+typedef struct WrittenPart {
+  unsigned char* data;
+  size_t size;
+  unsigned char bp;
+  StoredBlock* stored;
+  size_t nstored;
+} WrittenPart;
+
 typedef struct PartBatch {
   const ZopfliOptions* options;
   const unsigned char* in;
   size_t insize;
-  size_t first;
-  ZopfliPart* parts;
+  int final;
+  size_t nblocks;
+  volatile long next;  /* The first master block nobody took yet. */
+  WrittenPart* parts;
 } PartBatch;
 
-static void ComputeBatchPart(void* arg, size_t i) {
-  PartBatch* batch = (PartBatch*)arg;
-  size_t start = (batch->first + i) * ZOPFLI_MASTER_BLOCK_SIZE;
+/* Adds one to a counter shared by threads and returns what it was. */
+static long TakeNext(volatile long* next) {
+#ifdef _MSC_VER
+  return _InterlockedExchangeAdd(next, 1);
+#else
+  return __sync_fetch_and_add(next, 1);
+#endif
+}
+
+static size_t BitCount(size_t size, unsigned char bp) {
+  return bp == 0 ? size * 8 : (size - 1) * 8 + bp;
+}
+
+/* Computes a master block and writes it to an output of its own. */
+static void WritePart(const PartBatch* batch, size_t index,
+                      WrittenPart* written) {
+  size_t start = index * ZOPFLI_MASTER_BLOCK_SIZE;
   size_t end = start + ZOPFLI_MASTER_BLOCK_SIZE;
+  int final = batch->final && index + 1 == batch->nblocks;
+  ZopfliPart part;
+  size_t i;
   if (end > batch->insize) end = batch->insize;
-  /* Left empty: the whole batch is freed without being written. */
-  if (Stopped(batch->options)) return;
-  ComputePart(batch->options, batch->in, start, end, &batch->parts[i]);
+  ComputePart(batch->options, batch->in, start, end, &part);
+  /* Blocks can be missing after a stop: nothing of this gets written. */
+  if (!Stopped(batch->options)) {
+    for (i = 0; i <= part.npoints; i++) {
+      size_t lstart = i == 0 ? 0 : part.splitpoints[i - 1];
+      size_t lend = i == part.npoints ? part.lz77.size : part.splitpoints[i];
+      StoredBlock block;
+      block.at = BitCount(written->size, written->bp);
+      block.final = final && i == part.npoints;
+      if (AddLZ77BlockAutoType(batch->options, block.final, &part.lz77,
+                               lstart, lend, 0, block.range,
+                               &written->bp, &written->data, &written->size)) {
+        ZOPFLI_APPEND_DATA(block, &written->stored, &written->nstored);
+      }
+    }
+  }
+  FreePart(&part);
 }
 
 /*
-Dynamic blocks of a multi master block input, computed through
-options->parallel_for a batch at a time and written in order.
+Takes master blocks until none is left. As many of these run as there may be
+master blocks in memory at once.
+*/
+static void WriteParts(void* arg, size_t runner) {
+  PartBatch* batch = (PartBatch*)arg;
+  (void)runner;
+  while (!Stopped(batch->options)) {
+    size_t i = (size_t)TakeNext(&batch->next);
+    if (i >= batch->nblocks) return;
+    WritePart(batch, i, &batch->parts[i]);
+  }
+}
+
+/* Appends the bits of data from start to end. */
+static void AppendBits(const unsigned char* data, size_t start, size_t end,
+                       unsigned char* bp, unsigned char** out,
+                       size_t* outsize) {
+  for (; start < end && (start & 7) != 0; start++) {
+    AddBit((data[start >> 3] >> (start & 7)) & 1, bp, out, outsize);
+  }
+  for (; end - start >= 8; start += 8) {
+    unsigned byte = data[start >> 3];
+    if (*bp != 0) {
+      (*out)[*outsize - 1] |= (byte << *bp) & 255;
+      byte >>= 8 - *bp;
+    }
+    ZOPFLI_APPEND_DATA(byte, out, outsize);
+  }
+  for (; start < end; start++) {
+    AddBit((data[start >> 3] >> (start & 7)) & 1, bp, out, outsize);
+  }
+}
+
+/*
+Dynamic blocks of a multi master block input, computed and written through
+options->parallel_for, then joined in order.
 */
 static void DeflateParallel(const ZopfliOptions* options, int final,
                             const unsigned char* in, size_t insize,
                             unsigned char* bp, unsigned char** out,
                             size_t* outsize) {
-  size_t nblocks = (insize + ZOPFLI_MASTER_BLOCK_SIZE - 1) /
-                   ZOPFLI_MASTER_BLOCK_SIZE;
-  size_t width = options->parallel_width != 0 &&
-                 options->parallel_width < nblocks ?
-                 options->parallel_width : nblocks;
   PartBatch batch;
-  size_t i;
+  size_t width, i, j;
   batch.options = options;
   batch.in = in;
   batch.insize = insize;
-  batch.parts = (ZopfliPart*)malloc(sizeof(*batch.parts) * width);
+  batch.final = final;
+  batch.nblocks = (insize + ZOPFLI_MASTER_BLOCK_SIZE - 1) /
+                  ZOPFLI_MASTER_BLOCK_SIZE;
+  width = options->parallel_width != 0 &&
+          options->parallel_width < batch.nblocks ?
+          options->parallel_width : batch.nblocks;
+  batch.next = 0;
+  batch.parts = (WrittenPart*)calloc(batch.nblocks, sizeof(*batch.parts));
   if (!batch.parts) exit(-1); /* Allocation failed. */
 
-  for (batch.first = 0; batch.first < nblocks; batch.first += width) {
-    size_t n = nblocks - batch.first < width ? nblocks - batch.first : width;
-    /* Empty until computed: a stop can leave some parts out. */
-    for (i = 0; i < n; i++) {
-      ZopfliInitLZ77Store(in, &batch.parts[i].lz77);
-      batch.parts[i].splitpoints = 0;
-      batch.parts[i].npoints = 0;
+  options->parallel_for(options->parallel_ctx, width, WriteParts, &batch);
+  for (i = 0; i < batch.nblocks; i++) {
+    WrittenPart* part = &batch.parts[i];
+    if (!Stopped(options)) {
+      size_t done = 0;
+      for (j = 0; j < part->nstored; j++) {
+        const StoredBlock* block = &part->stored[j];
+        AppendBits(part->data, done, block->at, bp, out, outsize);
+        AddNonCompressedBlock(options, block->final, in, block->range[0],
+                              block->range[1], bp, out, outsize);
+        done = block->at;
+      }
+      AppendBits(part->data, done, BitCount(part->size, part->bp),
+                 bp, out, outsize);
     }
-    options->parallel_for(options->parallel_ctx, n, ComputeBatchPart, &batch);
-    if (Stopped(options)) {
-      for (i = 0; i < n; i++) FreePart(&batch.parts[i]);
-      break;
-    }
-    for (i = 0; i < n; i++) {
-      EmitPart(options, final && batch.first + i + 1 == nblocks,
-               &batch.parts[i], bp, out, outsize);
-    }
+    free(part->data);
+    free(part->stored);
   }
 
   free(batch.parts);
