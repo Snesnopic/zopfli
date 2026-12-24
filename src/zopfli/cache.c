@@ -20,8 +20,10 @@ Author: jyrki.alakuijala@gmail.com (Jyrki Alakuijala)
 #include "cache.h"
 
 #include <assert.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #ifdef ZOPFLI_LONGEST_MATCH_CACHE
 
@@ -99,9 +101,13 @@ void ZopfliCacheToSublen(const ZopfliLongestMatchCache* lmc,
   for (j = 0; j < ZOPFLI_CACHE_LENGTH; j++) {
     unsigned length = cache[j * 3] + 3;
     unsigned dist = cache[j * 3 + 1] + 256 * cache[j * 3 + 2];
-    for (i = prevlength; i <= length; i++) {
-      sublen[i] = dist;
+    /* Four at a time: what goes past length is written again by the next one,
+    or not used. */
+    uint64_t dists = dist * (uint64_t)0x0001000100010001;
+    for (i = prevlength; i <= length && i + 3 <= ZOPFLI_MAX_MATCH; i += 4) {
+      memcpy(&sublen[i], &dists, 8);
     }
+    for (; i <= length; i++) sublen[i] = dist;
     if (length == maxlength) break;
     prevlength = length + 1;
   }
