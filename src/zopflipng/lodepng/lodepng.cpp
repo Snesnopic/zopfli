@@ -31,6 +31,9 @@ Rename this file to lodepng.cpp to use it for C++, or to lodepng.c to use it for
 #include "lodepng.h"
 
 #include <string.h> /* memcpy */
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+#include <intrin.h> /* _BitScanForward64 */
+#endif
 
 #ifdef LODEPNG_COMPILE_DISK
 #include <limits.h> /* LONG_MAX */
@@ -1572,13 +1575,37 @@ static unsigned countZeros(const unsigned char* data, size_t size, size_t pos) {
   return (unsigned)(data - start);
 }
 
+#if defined(_MSC_VER) || (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+#define LODEPNG_LITTLE_ENDIAN
+#endif
+
+/*the 8 bytes from p on, the first one lowest*/
+static unsigned long long load8(const unsigned char* p) {
+  unsigned long long x = 0;
+#ifdef LODEPNG_LITTLE_ENDIAN
+  memcpy(&x, p, 8);
+#else
+  int i;
+  for(i = 7; i >= 0; --i) x = (x << 8) | p[i];
+#endif
+  return x;
+}
+
 /*how many bytes from a and b on are the same, up to end; b is before a*/
 static const unsigned char* skipEqual(const unsigned char* a, const unsigned char* b, const unsigned char* end) {
   while(end - a >= 8) {
-    unsigned long long x, y;
-    memcpy(&x, a, 8);
-    memcpy(&y, b, 8);
-    if(x != y) break;
+    const unsigned long long x = load8(a) ^ load8(b);
+    if(x) {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+      unsigned long bit;
+      _BitScanForward64(&bit, x);
+      return a + (bit >> 3);
+#elif defined(__GNUC__)
+      return a + (__builtin_ctzll(x) >> 3);
+#else
+      break;
+#endif
+    }
     a += 8;
     b += 8;
   }
@@ -1598,6 +1625,138 @@ static void updateHashChain(Hash* hash, size_t wpos, unsigned hashval, unsigned 
   hash->zeros[wpos] = numzeros;
   if(hash->headz[numzeros] != -1) hash->chainz[wpos] = hash->headz[numzeros];
   hash->headz[numzeros] = (int)wpos;
+}
+
+/*the match lengths of MatchFinder's chains*/
+#define FINDER_CHAINS 9
+#define FINDER_LONGEST 64
+static const unsigned char FINDER_LENGTHS[FINDER_CHAINS] = {3, 4, 5, 6, 8, 10, 16, 32, FINDER_LONGEST};
+#define FINDER_HASH_BITS 14
+#define FINDER_BATCH 512
+/*steps per byte along encodeLZ77's own chains from which on MatchFinder is faster*/
+#define FINDER_STEPS 8
+
+/*
+Finds the matches encodeLZ77's own search finds, with a chain of the positions sharing 3 bytes, one of those sharing
+4 and so on. After a match of n bytes only a longer one counts, and that one shares the bytes up to the n+1st: the
+search goes on along the chain of the longest string that ends there, which few positions share.
+*/
+typedef struct MatchFinder {
+  unsigned* head; /*per chain, the last position with each hash value*/
+  unsigned short* link; /*per chain, circular: how far back the position before with the same hash is, 0 for none*/
+  unsigned size; /*of each circular chain, a power of two*/
+  size_t begin, end; /*the positions in the chains are of these bytes*/
+  size_t filled; /*the positions before this one are in the chains*/
+} MatchFinder;
+
+static unsigned finder_init(MatchFinder* finder, unsigned windowsize, size_t begin, size_t end) {
+  size_t i, heads = (size_t)FINDER_CHAINS << FINDER_HASH_BITS;
+  finder->size = windowsize * 2;
+  finder->begin = finder->filled = begin;
+  finder->end = end;
+  finder->head = (unsigned*)lodepng_malloc(heads * sizeof(unsigned));
+  finder->link = (unsigned short*)lodepng_malloc((size_t)FINDER_CHAINS * finder->size * sizeof(unsigned short));
+  if(!finder->head || !finder->link) return 83; /*alloc fail*/
+  for(i = 0; i != heads; ++i) finder->head[i] = 0u - windowsize; /*too far back to count*/
+  return 0;
+}
+
+static void finder_cleanup(MatchFinder* finder) {
+  lodepng_free(finder->head);
+  lodepng_free(finder->link);
+}
+
+/*adds the next positions to every chain*/
+static void finder_fill(MatchFinder* finder, const unsigned char* in, unsigned windowsize) {
+  const unsigned long long mul = 0x9E3779B185EBCA87ull;
+  unsigned long long value[FINDER_BATCH], hash8[FINDER_BATCH + FINDER_LONGEST];
+  unsigned short hash[FINDER_BATCH];
+  const size_t start = finder->filled, left = finder->end - start;
+  const unsigned n = left < FINDER_BATCH ? (unsigned)left : FINDER_BATCH, mask = finder->size - 1;
+  const unsigned at = (unsigned)(start - finder->begin), shift = 64 - FINDER_HASH_BITS;
+  unsigned i, c;
+  for(i = 0; i != n + FINDER_LONGEST; ++i) {
+    unsigned long long x = 0;
+    if(left >= i + 8) {
+      x = load8(in + start + i);
+    } else {
+      size_t j;
+      for(j = left; j > i; --j) x = (x << 8) | in[start + j - 1];
+    }
+    if(i < n) value[i] = x;
+    hash8[i] = x * mul;
+  }
+  for(c = 0; c != FINDER_CHAINS; ++c) {
+    const unsigned length = FINDER_LENGTHS[c];
+    unsigned* head = finder->head + ((size_t)c << FINDER_HASH_BITS);
+    unsigned short* link = finder->link + (size_t)c * finder->size;
+    if(length < 8) {
+      const unsigned up = 64 - 8 * length;
+      for(i = 0; i != n; ++i) hash[i] = (unsigned short)(((value[i] << up) * mul) >> shift);
+    } else if(length == 8) {
+      for(i = 0; i != n; ++i) hash[i] = (unsigned short)(hash8[i] >> shift);
+    } else if(length <= 16) {
+      const unsigned long long* tail = hash8 + length - 8;
+      for(i = 0; i != n; ++i) hash[i] = (unsigned short)(((hash8[i] ^ (tail[i] >> 29) ^ (tail[i] << 7)) * mul) >> shift);
+    } else {
+      const unsigned long long* tail = hash8 + length - 16;
+      for(i = 0; i != n; ++i) {
+        hash[i] = (unsigned short)((((hash8[i] ^ (hash8[i + 8] >> 29)) * 3 +
+                                     (tail[i] ^ (tail[i + 8] >> 31)) * 0x2545F4914F6CDD1Dull) * mul) >> shift);
+      }
+    }
+    for(i = 0; i != n; ++i) {
+      const unsigned back = at + i - head[hash[i]];
+      link[(at + i) & mask] = back < windowsize ? (unsigned short)back : 0;
+      head[hash[i]] = at + i;
+    }
+  }
+  finder->filled += n;
+}
+
+/*The longest match of at least 3 and more than *length bytes at pos, the closest of those, or the closest of at least
+nicematch bytes; leaves *length and *offset alone if there is none.*/
+static void finder_search(MatchFinder* finder, const unsigned char* in, size_t pos, unsigned windowsize,
+                          unsigned nicematch, unsigned* length, unsigned* offset) {
+  const size_t left = finder->end - pos;
+  const unsigned limit = left < MAX_SUPPORTED_DEFLATE_LENGTH ? (unsigned)left : (unsigned)MAX_SUPPORTED_DEFLATE_LENGTH;
+  const unsigned char* here = in + pos;
+  const unsigned mask = finder->size - 1;
+  /*a string further on in the match can start so early that the match would start before the first byte*/
+  const unsigned farthest = pos - finder->begin < windowsize ? (unsigned)(pos - finder->begin) : windowsize - 1;
+  unsigned best = *length < 2 ? 2 : *length, c = 0;
+  while(finder->filled < finder->end && finder->filled < pos + MAX_SUPPORTED_DEFLATE_LENGTH) {
+    finder_fill(finder, in, windowsize);
+  }
+  while(best < limit) {
+    const unsigned short* link;
+    unsigned at, distance = 0, found = 0;
+    while(c + 1 < FINDER_CHAINS && FINDER_LENGTHS[c + 1] <= best + 1) ++c;
+    link = finder->link + (size_t)c * finder->size;
+    at = (unsigned)(pos - finder->begin) + best + 1 - FINDER_LENGTHS[c];
+    for(;;) {
+      const unsigned jump = link[(at - distance) & mask];
+      distance += jump;
+      if(!jump || distance > farthest) break;
+      if(best >= 7) {
+        unsigned long long a, b;
+        memcpy(&a, here + best - 7, 8);
+        memcpy(&b, here + best - 7 - distance, 8);
+        if(a != b) continue;
+        /*and the first 8, where most of those that share only the end differ*/
+        memcpy(&a, here, 8);
+        memcpy(&b, here - distance, 8);
+        if(a != b) continue;
+      }
+      found = (unsigned)(skipEqual(here, here - distance, here + limit) - here);
+      if(found > best) break;
+      found = 0;
+    }
+    if(!found) break;
+    best = *length = found;
+    *offset = distance;
+    if(best >= nicematch) break;
+  }
 }
 
 /*
@@ -1630,7 +1789,9 @@ static unsigned encodeLZ77(uivector* out, Hash* hash,
   unsigned prev_offset;
   const unsigned char *lastptr, *foreptr, *backptr;
   unsigned hashpos;
-  unsigned follow; /*whether hashpos is on the chain of bytes ahead of pos instead of its own*/
+  size_t steps = 0; /*along the chains, in this block*/
+  MatchFinder finder;
+  unsigned use_finder = 0;
 
   if(windowsize == 0 || windowsize > 32768) return 60; /*error: windowsize smaller/larger than allowed*/
   if((windowsize & (windowsize - 1)) != 0) return 90; /*error: must be power of two*/
@@ -1662,11 +1823,14 @@ static unsigned encodeLZ77(uivector* out, Hash* hash,
 
     /*search for the longest string*/
     prev_offset = 0;
-    follow = 0;
-    for(;;) {
+    if(use_finder) {
+      /*after a match only one longer by 2 counts*/
+      if(lazy && lazylength + 1 < nicematch) length = lazylength + 1;
+      finder_search(&finder, in, pos, windowsize, nicematch, &length, &offset);
+    } else for(;;) {
+      ++steps;
       if(chainlength++ >= maxchainlength) break;
-      /*following the bytes at some distance ahead, the offset is already known*/
-      if(!follow) current_offset = (unsigned)(hashpos <= wpos ? wpos - hashpos : wpos - hashpos + windowsize);
+      current_offset = (unsigned)(hashpos <= wpos ? wpos - hashpos : wpos - hashpos + windowsize);
 
       if(current_offset < prev_offset) break; /*stop when went completely around the circular buffer*/
       prev_offset = current_offset;
@@ -1677,7 +1841,7 @@ static unsigned encodeLZ77(uivector* out, Hash* hash,
         backptr = &in[pos - current_offset];
 
         /*common case in PNGs is lots of zeros. Quickly skip over them as a speedup*/
-        if(numzeros >= 3 && !follow) {
+        if(numzeros >= 3) {
           unsigned skip = hash->zeros[hashpos];
           if(skip > numzeros) skip = numzeros;
           backptr += skip;
@@ -1693,50 +1857,7 @@ static unsigned encodeLZ77(uivector* out, Hash* hash,
           /*jump out once a length of max length is found (speed gain). This also jumps
           out if length is MAX_SUPPORTED_DEFLATE_LENGTH*/
           if(current_length >= nicematch) break;
-
-          /*a longer match shares every 3 bytes of this one, so go on along the chain that jumps back the furthest.
-          Not near the start of a block, whose previous 2 positions are hashed differently, nor inside zeros, which
-          are hashed by their count, nor where the chain length can run out.*/
-          if(length >= 3 && pos - inpos >= windowsize && maxchainlength >= windowsize && (numzeros < 3 || length > numzeros)) {
-            unsigned ahead = length - 3, best = 0, slot = (unsigned)((wpos - current_offset) & (windowsize - 1));
-            if(ahead > current_offset) ahead = current_offset; /*what comes after pos isn't in the chains yet*/
-            for(i = 0; i <= ahead; ++i) {
-              unsigned at = (slot + i) & (windowsize - 1);
-              unsigned jump = (at - hash->chain[at]) & (windowsize - 1);
-              if(jump == 0) jump = windowsize; /*no earlier position*/
-              if(jump > best) {
-                best = jump;
-                hashpos = at;
-              }
-            }
-            if(current_offset + best >= windowsize) break;
-            follow = 1;
-          }
         }
-      }
-
-      if(follow) {
-        /*on to the next position whose last 4 bytes up to the one after the best length are the same*/
-        const unsigned short* chain = hash->chain;
-        const int* val = hash->val;
-        const int key = val[hashpos];
-        const unsigned char* last = &in[pos + length - 3];
-        unsigned want, have;
-        if(last + 3 >= lastptr) break; /*as long as it gets*/
-        memcpy(&want, last, 4);
-        do {
-          unsigned next = chain[hashpos];
-          unsigned jump = (hashpos - next) & (windowsize - 1);
-          current_offset += jump;
-          if(jump == 0 || current_offset >= windowsize || val[next] != key) {
-            follow = 2;
-            break;
-          }
-          hashpos = next;
-          memcpy(&have, last - current_offset, 4);
-        } while(have != want);
-        if(follow == 2) break;
-        continue;
       }
 
       if(hashpos == hash->chain[hashpos]) break;
@@ -1749,6 +1870,18 @@ static unsigned encodeLZ77(uivector* out, Hash* hash,
         /*outdated hash value, happens if particular value was not encountered in whole last window*/
         if(hash->val[hashpos] != (int)hashval) break;
       }
+    }
+
+    /*where the chains are long, MatchFinder's cost less. Not near the start of a block, whose previous 2 positions are
+    hashed differently: there only the search above gives its own matches.*/
+    if(!use_finder && steps > 16384 + (pos - inpos) * FINDER_STEPS && maxchainlength >= windowsize && nicematch >= 3 &&
+       (inpos == 0 || pos - inpos >= windowsize)) {
+      error = finder_init(&finder, windowsize, pos - inpos < windowsize ? inpos : pos + 1 - windowsize, insize);
+      if(error) {
+        finder_cleanup(&finder);
+        break;
+      }
+      use_finder = 1;
     }
 
     if(lazymatching) {
@@ -1799,6 +1932,7 @@ static unsigned encodeLZ77(uivector* out, Hash* hash,
     }
   } /*end of the loop through each character of input*/
 
+  if(use_finder) finder_cleanup(&finder);
   return error;
 }
 
